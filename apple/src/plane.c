@@ -637,12 +637,36 @@ static int apple_plane_prepare_fb(struct drm_plane *plane,
 	return 0;
 }
 
+#ifdef __FreeBSD__
+#include <machine/cpufunc.h>
+
+/*
+ * drm_panic drew into the scanned-out buffer through its CPU mapping:
+ * write the lines back from the cache so the display engine reads them.
+ */
+static void apple_plane_panic_flush(struct drm_plane *plane)
+{
+	struct drm_gem_dma_object *dma_obj;
+	struct drm_framebuffer *fb;
+
+	if (!plane->state || !(fb = plane->state->fb))
+		return;
+	dma_obj = drm_fb_dma_get_gem_obj(fb, 0);
+	if (dma_obj && dma_obj->vaddr)
+		cpu_dcache_wb_range(dma_obj->vaddr, dma_obj->base.size);
+}
+#define	APPLE_PANIC_FLUSH	.panic_flush = apple_plane_panic_flush,
+#else
+#define	APPLE_PANIC_FLUSH
+#endif
+
 static const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs = {
 	.prepare_fb	= apple_plane_prepare_fb,
 	.cleanup_fb	= apple_plane_cleanup_fb,
 	.atomic_check	= apple_plane_atomic_check,
 	.atomic_update	= apple_plane_atomic_update,
 	.get_scanout_buffer = drm_fb_dma_get_scanout_buffer,
+	APPLE_PANIC_FLUSH
 };
 
 static const struct drm_plane_helper_funcs apple_plane_helper_funcs = {
@@ -982,6 +1006,7 @@ static const struct drm_plane_helper_funcs apple_primary_plane_helper_funcs_v26_
 	.atomic_check = apple_plane_atomic_check_v26_6,
 	.atomic_update = apple_plane_atomic_update,
 	.get_scanout_buffer = drm_fb_dma_get_scanout_buffer,
+	APPLE_PANIC_FLUSH
 };
 
 struct drm_plane *apple_plane_init_v26_6(struct drm_device *dev,
