@@ -356,10 +356,11 @@ static void draw_panic_static_user(struct drm_scanout_buffer *sb)
  */
 static int draw_line_with_wrap(struct drm_scanout_buffer *sb, const struct font_desc *font,
 			       struct drm_panic_line *line, int yoffset, int top,
-			       u32 fg_color)
+			       int left, u32 fg_color)
 {
-	int chars_per_row = sb->width / font->width;
-	struct drm_rect r_txt = DRM_RECT_INIT(0, yoffset, sb->width, sb->height);
+	int chars_per_row = (sb->width - 2 * left) / font->width;
+	struct drm_rect r_txt = DRM_RECT_INIT(left, yoffset, sb->width - 2 * left,
+					      sb->height);
 	struct drm_panic_line line_wrap;
 
 	if (line->len > chars_per_row) {
@@ -438,7 +439,12 @@ static int draw_freebsd_panic_header(struct drm_scanout_buffer *sb,
 	size_t i;
 	int y, n;
 
-	y = font->height / 2;
+	/*
+	 * Two rows down: the MacBook's camera notch covers the middle of the
+	 * top 64-74 pixels (the menu bar's height on macOS), and the title is
+	 * centred.
+	 */
+	y = font->height * 2;
 	drm_rect_init(&r, 0, y, sb->width, font->height);
 	drm_panic_fill(sb, &r, fg);
 	draw_txt_rectangle(sb, font, &title, 1, true, &r, bg);
@@ -488,13 +494,18 @@ static void draw_panic_static_kmsg(struct drm_scanout_buffer *sb)
 	char kmsg_buf[512];
 	size_t kmsg_len;
 	struct drm_panic_line line;
-	int yoffset, top = 0;
+	int yoffset, top = 0, left = 0;
 	u32 color;
 
 	if (!font)
 		return;
 
 	yoffset = sb->height - font->height - (sb->height % font->height) / 2;
+#ifdef __FreeBSD__
+	/* clear of the rounded corners: a character in, half a row up */
+	left = font->width;
+	yoffset -= font->height / 2;
+#endif
 
 	/* Fill with the background color, and draw text on top */
 	drm_panic_fill(sb, &r_screen, bg_color);
@@ -522,7 +533,8 @@ static void draw_panic_static_kmsg(struct drm_scanout_buffer *sb)
 			if (line.len >= 6 && strncmp(line.txt, "panic:", 6) == 0)
 				color = hi_color;
 #endif
-			yoffset = draw_line_with_wrap(sb, font, &line, yoffset, top, color);
+			yoffset = draw_line_with_wrap(sb, font, &line, yoffset, top, left,
+						      color);
 			end = start;
 			start--;
 		}
