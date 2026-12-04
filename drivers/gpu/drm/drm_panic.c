@@ -351,10 +351,12 @@ static void draw_panic_static_user(struct drm_scanout_buffer *sb)
 
 /*
  * Draw one line of kmsg, and handle wrapping if it won't fit in the screen width.
- * Return the y-offset of the next line.
+ * Return the y-offset of the next line. Nothing is drawn above top (FreeBSD:
+ * the header is there; upstream draws up to 0).
  */
 static int draw_line_with_wrap(struct drm_scanout_buffer *sb, const struct font_desc *font,
-			       struct drm_panic_line *line, int yoffset, u32 fg_color)
+			       struct drm_panic_line *line, int yoffset, int top,
+			       u32 fg_color)
 {
 	int chars_per_row = sb->width / font->width;
 	struct drm_rect r_txt = DRM_RECT_INIT(0, yoffset, sb->width, sb->height);
@@ -365,14 +367,14 @@ static int draw_line_with_wrap(struct drm_scanout_buffer *sb, const struct font_
 		line_wrap.txt = line->txt + line->len - line_wrap.len;
 		draw_txt_rectangle(sb, font, &line_wrap, 1, false, &r_txt, fg_color);
 		r_txt.y1 -= font->height;
-		if (r_txt.y1 < 0)
+		if (r_txt.y1 < top)
 			return r_txt.y1;
 		while (line_wrap.txt > line->txt) {
 			line_wrap.txt -= chars_per_row;
 			line_wrap.len = chars_per_row;
 			draw_txt_rectangle(sb, font, &line_wrap, 1, false, &r_txt, fg_color);
 			r_txt.y1 -= font->height;
-			if (r_txt.y1 < 0)
+			if (r_txt.y1 < top)
 				return r_txt.y1;
 		}
 	} else {
@@ -382,23 +384,112 @@ static int draw_line_with_wrap(struct drm_scanout_buffer *sb, const struct font_
 	return r_txt.y1;
 }
 
+#ifdef __FreeBSD__
+/*
+ * FreeBSD (M5): the kmsg screen in colours that cannot be mistaken for the
+ * console (white on blue, the "panic:" lines in yellow), under a header that
+ * says what happened and what to do. The machine is held until it is
+ * switched off (kern.panic_reboot_wait_time=-1), so the header says how.
+ */
+extern const char version[];
+extern volatile time_t time_uptime;
+
+#define	FREEBSD_PANIC_BG	0x0a2a7a	/* deep blue */
+#define	FREEBSD_PANIC_FG	0xffffff
+#define	FREEBSD_PANIC_HI	0xffe066	/* yellow */
+
+static const char *const freebsd_panic_help[] = {
+	"The computer has stopped and will stay like this until it is switched off.",
+	"To switch it off, hold the power button for about 10 seconds. Unsaved work is lost.",
+	"A photo of this screen helps find the cause. The kernel log is below, newest last.",
+};
+
+/* Text from y down, one character in from each side, wrapped onto at most max_rows. */
+static int draw_header_text(struct drm_scanout_buffer *sb, const struct font_desc *font,
+			    const char *txt, size_t len, int y, int max_rows, u32 color)
+{
+	size_t cpr = sb->width / font->width - 2;
+	struct drm_panic_line l;
+	struct drm_rect r;
+	int rows = 0;
+
+	do {
+		l.txt = txt;
+		l.len = min(len, cpr);
+		drm_rect_init(&r, font->width, y, sb->width - 2 * font->width, font->height);
+		draw_txt_rectangle(sb, font, &l, 1, false, &r, color);
+		txt += l.len;
+		len -= l.len;
+		y += font->height;
+	} while (len > 0 && ++rows < max_rows);
+	return y;
+}
+
+/* The header; returns the first y the log may use. */
+static int draw_freebsd_panic_header(struct drm_scanout_buffer *sb,
+				     const struct font_desc *font, u32 fg, u32 bg, u32 hi)
+{
+	static const struct drm_panic_line title =
+		PANIC_LINE("FreeBSD stopped because of a kernel panic");
+	const struct drm_panic_line *desc = &panic_msg[panic_msg_lines - 1];
+	static char buf[512];
+	struct drm_rect r;
+	const char *nl;
+	size_t i;
+	int y, n;
+
+	y = font->height / 2;
+	drm_rect_init(&r, 0, y, sb->width, font->height);
+	drm_panic_fill(sb, &r, fg);
+	draw_txt_rectangle(sb, font, &title, 1, true, &r, bg);
+	y += font->height * 3 / 2;
+
+	n = snprintf(buf, sizeof(buf), "panic: %.*s", (int)desc->len,
+		     desc->txt != NULL ? desc->txt : "(no message)");
+	y = draw_header_text(sb, font, buf, min_t(size_t, n, sizeof(buf) - 1), y, 3, hi);
+	y += font->height / 2;
+
+	for (i = 0; i < ARRAY_SIZE(freebsd_panic_help); i++)
+		y = draw_header_text(sb, font, freebsd_panic_help[i],
+				     strlen(freebsd_panic_help[i]), y, 2, fg);
+
+	nl = strchr(version, '\n');
+	n = snprintf(buf, sizeof(buf), "%.*s   (up %jd:%02jd)",
+		     (int)(nl != NULL ? nl - version : strlen(version)), version,
+		     (intmax_t)(time_uptime / 3600), (intmax_t)(time_uptime / 60 % 60));
+	y = draw_header_text(sb, font, buf, min_t(size_t, n, sizeof(buf) - 1), y, 1, fg);
+
+	y += font->height / 4;
+	drm_rect_init(&r, font->width, y, sb->width - 2 * font->width, 3);
+	drm_panic_fill(sb, &r, fg);
+	return y + font->height / 4;
+}
+#endif
+
 /*
  * Draw the kmsg buffer to the screen, starting from the youngest message at the bottom,
  * and going up until reaching the top of the screen.
  */
 static void draw_panic_static_kmsg(struct drm_scanout_buffer *sb)
 {
+#ifdef __FreeBSD__
+	u32 fg_color = drm_draw_color_from_xrgb8888(FREEBSD_PANIC_FG, sb->format->format);
+	u32 bg_color = drm_draw_color_from_xrgb8888(FREEBSD_PANIC_BG, sb->format->format);
+	u32 hi_color = drm_draw_color_from_xrgb8888(FREEBSD_PANIC_HI, sb->format->format);
+#else
 	u32 fg_color = drm_draw_color_from_xrgb8888(CONFIG_DRM_PANIC_FOREGROUND_COLOR,
 						    sb->format->format);
 	u32 bg_color = drm_draw_color_from_xrgb8888(CONFIG_DRM_PANIC_BACKGROUND_COLOR,
 						    sb->format->format);
+#endif
 	const struct font_desc *font = get_default_font(sb->width, sb->height, NULL, NULL);
 	struct drm_rect r_screen = DRM_RECT_INIT(0, 0, sb->width, sb->height);
 	struct kmsg_dump_iter iter;
 	char kmsg_buf[512];
 	size_t kmsg_len;
 	struct drm_panic_line line;
-	int yoffset;
+	int yoffset, top = 0;
+	u32 color;
 
 	if (!font)
 		return;
@@ -407,6 +498,9 @@ static void draw_panic_static_kmsg(struct drm_scanout_buffer *sb)
 
 	/* Fill with the background color, and draw text on top */
 	drm_panic_fill(sb, &r_screen, bg_color);
+#ifdef __FreeBSD__
+	top = draw_freebsd_panic_header(sb, font, fg_color, bg_color, hi_color);
+#endif
 
 	kmsg_dump_rewind(&iter);
 	while (kmsg_dump_get_buffer(&iter, false, kmsg_buf, sizeof(kmsg_buf), &kmsg_len)) {
@@ -416,14 +510,19 @@ static void draw_panic_static_kmsg(struct drm_scanout_buffer *sb)
 		/* ignore terminating NUL and newline */
 		start = kmsg_buf + kmsg_len - 2;
 		end = kmsg_buf + kmsg_len - 1;
-		while (start > kmsg_buf && yoffset >= 0) {
+		while (start > kmsg_buf && yoffset >= top) {
 			while (start > kmsg_buf && *start != '\n')
 				start--;
 			/* don't count the newline character */
 			line.txt = start + (start == kmsg_buf ? 0 : 1);
 			line.len = end - line.txt;
 
-			yoffset = draw_line_with_wrap(sb, font, &line, yoffset, fg_color);
+			color = fg_color;
+#ifdef __FreeBSD__
+			if (line.len >= 6 && strncmp(line.txt, "panic:", 6) == 0)
+				color = hi_color;
+#endif
+			yoffset = draw_line_with_wrap(sb, font, &line, yoffset, top, color);
 			end = start;
 			start--;
 		}
